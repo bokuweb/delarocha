@@ -406,6 +406,89 @@ test "worker shrink and retained-capacity limit keep results identical" {
     try std.testing.expect(capped.retainedBytes() <= limit);
 }
 
+test "best path cost matches an exhaustive search over homographs" {
+    // Many homographs with few connection ids, so positions have several
+    // predecessors and neighboring candidates both share and change left ids.
+    const allocator = std.testing.allocator;
+    const id_count = 4;
+    const words = [_][]const u8{ "a", "b", "ab", "ba", "aab", "bab" };
+    var kept_nodes: usize = 0;
+    var all_nodes: usize = 0;
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const random = prng.random();
+
+    for (0..40) |_| {
+        var lex: std.ArrayList(u8) = .empty;
+        defer lex.deinit(allocator);
+        for (words) |word| {
+            for (0..1 + random.uintLessThan(usize, 6)) |_| {
+                const row = try std.fmt.allocPrint(allocator, "{s},{d},{d},{d},f\n", .{
+                    word, random.uintLessThan(u16, id_count), random.uintLessThan(u16, id_count), random.intRangeAtMost(i32, -20, 20),
+                });
+                defer allocator.free(row);
+                try lex.appendSlice(allocator, row);
+            }
+        }
+        var matrix: std.ArrayList(u8) = .empty;
+        defer matrix.deinit(allocator);
+        try matrix.appendSlice(allocator, "4 4\n");
+        for (0..id_count) |right| {
+            for (0..id_count) |left| {
+                const row = try std.fmt.allocPrint(allocator, "{d} {d} {d}\n", .{ right, left, random.intRangeAtMost(i32, -20, 20) });
+                defer allocator.free(row);
+                try matrix.appendSlice(allocator, row);
+            }
+        }
+        var dict = try Dictionary.fromRawBytes(allocator, lex.items, matrix.items, "DEFAULT 0 1 0\n", "DEFAULT,0,0,10000,*\n");
+        defer dict.deinit();
+        var worker = Worker.init(allocator, &dict, null);
+        defer worker.deinit();
+        // Collecting often, down to every position, must not lose a path.
+        worker.collect_interval = 1 + random.uintLessThan(usize, 64);
+        var uncollected = Worker.init(allocator, &dict, null);
+        defer uncollected.deinit();
+        uncollected.collect_enabled = false;
+
+        var input: [24]u8 = undefined;
+        for (&input) |*byte| byte.* = if (random.boolean()) 'a' else 'b';
+
+        // Cheapest cost of reaching each position with each right id.
+        const unreachable_cost: i32 = std.math.maxInt(i32) / 2;
+        var best: [input.len + 1][id_count]i32 = @splat(@splat(unreachable_cost));
+        best[0][0] = 0;
+        for (0..input.len) |begin| {
+            for (dict.entries) |entry| {
+                if (!std.mem.startsWith(u8, input[begin..], entry.surface)) continue;
+                const slot = &best[begin + entry.surface.len][entry.right_id];
+                for (best[begin], 0..) |prev, right| {
+                    slot.* = @min(slot.*, prev + dict.matrix.cost(@intCast(right), entry.left_id) + entry.word_cost);
+                }
+            }
+        }
+        var expected: i32 = unreachable_cost;
+        for (best[input.len], 0..) |cost, right| expected = @min(expected, cost + dict.matrix.cost(@intCast(right), 0));
+
+        // The path must cost what its tokens add up to, and be the cheapest.
+        const tokens = try worker.tokenize(&input);
+        try expectSameTokens(try uncollected.tokenize(&input), tokens);
+        try std.testing.expect(worker.nodes.items.len <= uncollected.nodes.items.len);
+        kept_nodes += worker.nodes.items.len;
+        all_nodes += uncollected.nodes.items.len;
+        try std.testing.expectEqual(tokens.len, try worker.tokenizeCount(&input));
+        var total: i32 = 0;
+        var right: u16 = 0;
+        for (tokens) |token| {
+            const entry = dict.entries[token.word_id];
+            try std.testing.expectEqualStrings(entry.surface, input[token.start..token.end]);
+            total += dict.matrix.cost(right, entry.left_id) + entry.word_cost;
+            right = entry.right_id;
+            try std.testing.expectEqual(total, token.total_cost);
+        }
+        try std.testing.expectEqual(expected, total + dict.matrix.cost(right, 0));
+    }
+    try std.testing.expect(kept_nodes < all_nodes);
+}
+
 test "connection-id renumbering preserves tokenization" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xc0ffee);

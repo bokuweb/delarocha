@@ -2084,6 +2084,7 @@ fn buildTrie(allocator: Allocator, entries: []const Entry, matrix: *const Connec
     }
 
     var edge_offset: usize = 0;
+    var kept_terms: usize = 0;
     for (build_nodes.items, 0..) |node, i| {
         const node_edges = edges[edge_offset .. edge_offset + node.edge_len];
         var edge_index = node.first_edge;
@@ -2096,22 +2097,43 @@ fn buildTrie(allocator: Allocator, entries: []const Entry, matrix: *const Connec
 
         const word_offset: usize = word_starts[i];
         const count_start = count_terms.items.len;
-        for (terms[word_offset .. word_offset + node.word_len]) |term| {
+        const node_terms = terms[word_offset .. word_offset + node.word_len];
+        for (node_terms) |term| {
             try appendCountTerm(allocator, &count_terms, term, count_start, matrix);
         }
+        // Move the terms that can be on a best path to the front. Checking
+        // against the ones already kept is enough, as domination is
+        // transitive.
+        const kept_start = kept_terms;
+        for (node_terms, 1..) |term, next| {
+            const dominated = for (terms[kept_start..kept_terms]) |other| {
+                if (fullTermDominates(matrix, other, term, true)) break true;
+            } else for (node_terms[next..]) |other| {
+                if (fullTermDominates(matrix, other, term, false)) break true;
+            } else false;
+            if (dominated) continue;
+            terms[kept_terms] = term;
+            kept_terms += 1;
+        }
+        word_starts[i] = try narrowTrieOffset(kept_start);
         nodes[i] = .{ .edge_start = try narrowTrieOffset(edge_offset), .edge_len = node.edge_len };
         count_starts[i] = try narrowTrieOffset(count_start);
         edge_offset += node.edge_len;
     }
+    word_starts[build_nodes.items.len] = try narrowTrieOffset(kept_terms);
     count_starts[build_nodes.items.len] = try narrowTrieOffset(count_terms.items.len);
 
+    const final_terms = try allocator.dupe(TrieTerm, terms[0..kept_terms]);
+    errdefer allocator.free(final_terms);
+    const final_count_terms = try count_terms.toOwnedSlice(allocator);
+    allocator.free(terms);
     return .{
         .nodes = nodes,
         .edges = edges,
         .word_starts = word_starts,
         .count_starts = count_starts,
-        .terms = terms,
-        .count_terms = try count_terms.toOwnedSlice(allocator),
+        .terms = final_terms,
+        .count_terms = final_count_terms,
     };
 }
 
@@ -2145,6 +2167,21 @@ fn appendCountTerm(allocator: Allocator, terms: *std.ArrayList(TrieCountTerm), t
         index += 1;
     }
     try terms.append(allocator, candidate);
+}
+
+/// Whether `rhs` can never be on the best path because `lhs`, a term of the
+/// same surface, serves every predecessor at least as well. Ties go to the
+/// later term, so an earlier `lhs` has to be `strict`ly cheaper.
+fn fullTermDominates(matrix: *const ConnectionMatrix, lhs: TrieTerm, rhs: TrieTerm, strict: bool) bool {
+    if (lhs.right_id != rhs.right_id) return false;
+    const lhs_row = matrix.costs[@as(usize, lhs.left_id) * matrix.right_size ..][0..matrix.right_size];
+    const rhs_row = matrix.costs[@as(usize, rhs.left_id) * matrix.right_size ..][0..matrix.right_size];
+    for (lhs_row, rhs_row) |lhs_connection, rhs_connection| {
+        const lhs_cost = @as(i32, lhs_connection) + lhs.word_cost;
+        const rhs_cost = @as(i32, rhs_connection) + rhs.word_cost;
+        if (lhs_cost > rhs_cost or (strict and lhs_cost == rhs_cost)) return false;
+    }
+    return true;
 }
 
 fn countTermDominates(matrix: *const ConnectionMatrix, lhs: TrieCountTerm, rhs: TrieCountTerm) bool {

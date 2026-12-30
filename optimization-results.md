@@ -87,6 +87,71 @@ tokenize出力digestは全load経路で一致。tokenize 1回あたりのcycle�
 | `MADV_WILLNEED` | load時間はやや短縮するが、ファイル全体がresidentになりpeak RSSが約89 MiBへ増加。 |
 | binary v3（feature offset table分離） | 残りのload時間約4 msの大半はentry recordを走査する際のpage faultで、v3なら不要になりcount-onlyのRSSも約30 MiB減る見込み。ただしformat変更が必要なため今回は見送り。 |
 
+## 追加評価（2026-12-30）: full経路のpredecessor探索
+
+### 採用
+
+| 候補 | 結果 |
+|---|---|
+| predecessorの連続配列化 | `begin`で終わるnodeを位置ごとに1回だけ`Worker.preds`（12 B/node）へ集め、候補ごとの連結リスト走査を配列走査に置き換えた。 |
+| 直前の`left_id`の結果を再利用 | 隣接する同表記語は`left_id`を共有することが多いため、直前1件の探索結果だけを保持する。7月に不採用とした`(begin, left_id)` cacheと違い表を持たず、短文も悪化しない。 |
+
+IPADIC v4、Apple M4、日本語Wikipedia。旧・新のprebuiltを交互に42回実行した最小値（cycles/byte）。外部負荷が高い状態で測ったため、中央値ではなく最小値を使った。countは未変更で、対照として測定。
+
+| 経路 | 変更前 | 変更後 |
+|---|---:|---:|
+| full（feature未解決）、約6 KB × 4区間の平均 | 107.3 | 91.2（-15%） |
+| full（feature解決込み）、同上 | 109.4 | 92.6（-15%） |
+| full（feature未解決）、短文200行 | 79.6 | 77.0（-3%） |
+| count-only、約6 KB × 4区間の平均（未変更） | 70.9 | 70.9 |
+
+1.5 MB・321,270 tokenのword id・end・costは変更前と一致。
+
+### 評価して不採用・見送り
+
+| 候補 | 理由 |
+|---|---|
+| count-onlyへの同じ変更 | 試作では71.5から72.8 cycles/byteで改善なし。countのtermは辞書build時に支配関係で削減済み。 |
+| Blood 0.0.23への移植 | trie検索とViterbiだけを同じアルゴリズムで比較し、Zig 39.1に対し59.1 cycles/byte。raw pointerの読み書きごとにNULL検査が入る。 |
+
+## 追加評価（2026-12-30）: latticeのメモリ削減
+
+### 採用
+
+| 候補 | 結果 |
+|---|---|
+| full latticeの定期回収 | nodeが1,024個増えるごとに、以後の最良経路に入り得ないnode（`begin`より前で終わり、生存nodeの経路上にもないもの）を捨てて前へ詰める。候補追加の処理は変えない。 |
+| count latticeのnode再利用 | countは経路を復元しないため、終了位置の処理が済んだnodeをfree listへ戻して使い回す。 |
+| full trie termの支配関係による削減 | 同じ表記・同じ`right_id`で、どのpredecessorからも他のtermに勝てないtermを辞書build時に除く。IPADICで392,127件から378,916件、辞書は158 KB減。形式は変わらず既存の辞書も読めるが、効果を得るには辞書の再buildが必要。 |
+
+Workerが保持するメモリ（IPADIC v4）。変更前の値は、直前のpredecessor配列化の前後で同じ（「1行ずつ」のfullのみ、配列化前の45.6 KBから48.4 KBへ増えていた）。
+
+| 入力 | 経路 | 変更前 | 変更後 |
+|---|---|---:|---:|
+| 659 KBの文書を一度に処理 | full | 77.7 B/入力byte | 27.9 B/入力byte（-64%） |
+| 同上 | count | 31.5 B/入力byte | 6.0 B/入力byte（-81%） |
+| 同じ文書を1行ずつ処理 | full | 48.4 KB | 36.1 KB（-25%） |
+| 同上 | count | 13.3 KB | 2.9 KB（-78%） |
+
+速度（cycles/byte、Apple M4、交互139回の最小値、負荷が高い状態で計測）。「main」はpredecessor配列化の前、「配列化のみ」はその直後。
+
+| 経路・入力 | main | 配列化のみ | 今回（既存の辞書） | 今回（再buildした辞書） |
+|---|---:|---:|---:|---:|
+| full、約6 KB × 4区間の平均 | 106.8 | 90.2 | 91.5 | 88.6 |
+| full、短文200行 | 79.1 | 77.0 | 76.9 | 73.0 |
+| full、改行なし約4 KB | 105.4 | 89.8 | 94.8 | 91.0 |
+| full、改行なし約16 KB | 113.4 | 97.7 | 102.9 | 99.0 |
+| count、約6 KB × 4区間の平均 | 70.7 | 70.5 | 70.9 | 71.0 |
+| count、改行なし約16 KB | 74.6 | 73.6 | 76.5 | 77.4 |
+
+長い1行では回収の分だけ配列化のみより遅く（既存の辞書で約5%、再build後は約1%）、countの長い1行もmainより約3%遅い。1.5 MB・321,270 tokenのword id・end・costは、どちらの辞書でも変更前と一致。
+
+### 評価して不採用
+
+| 候補 | 理由 |
+|---|---|
+| fullの候補を1件ずつfree listで再利用 | メモリは同程度に減るが、候補ごとの処理が増え、配列化のみより約9%遅い。 |
+
 ## 検証
 
 - `cargo test -p delarocha --features zig-ffi`

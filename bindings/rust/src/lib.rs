@@ -3102,8 +3102,8 @@ pub mod ffi {
         /// lattice and token buffers, tokens parked by [`Self::tokenize_into`]
         /// (including their string capacity), and the per-word-id UTF-8 memo.
         /// The input-proportional parts grow to fit the largest input seen so
-        /// far (roughly 60 bytes per input byte natively for owned/view
-        /// tokenization, 32 bytes per input byte for count-only on IPADIC).
+        /// far (roughly 28 bytes per input byte natively for owned/view
+        /// tokenization, 6 bytes per input byte for count-only on IPADIC).
         /// Token views and spans read the native token array in place, so
         /// there are no Rust-side per-token buffers.
         pub fn retained_bytes(&self) -> usize {

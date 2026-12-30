@@ -223,8 +223,8 @@ and memoized, rather than on every emitted token.
 
 Workers keep their lattice and token buffers between calls so steady-state
 tokenization does not allocate. They grow to fit the largest input seen, about
-60 bytes per input byte for full tokenization and 32 for count-only on IPADIC
-(a 659 KB document leaves roughly 39 MB / 20 MB behind). To give that back:
+28 bytes per input byte for full tokenization and 6 for count-only on IPADIC
+(a 659 KB document leaves roughly 18 MB / 4 MB behind). To give that back:
 
 - `retained_bytes()` reports the capacity currently held.
 - `shrink_to(max_bytes)` frees buffers (largest first) until at most
