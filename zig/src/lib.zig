@@ -412,6 +412,8 @@ test "best path cost matches an exhaustive search over homographs" {
     const allocator = std.testing.allocator;
     const id_count = 4;
     const words = [_][]const u8{ "a", "b", "ab", "ba", "aab", "bab" };
+    var kept_nodes: usize = 0;
+    var all_nodes: usize = 0;
     var prng: std.Random.DefaultPrng = .init(0x5eed);
     const random = prng.random();
 
@@ -441,6 +443,11 @@ test "best path cost matches an exhaustive search over homographs" {
         defer dict.deinit();
         var worker = Worker.init(allocator, &dict, null);
         defer worker.deinit();
+        // Collecting often, down to every position, must not lose a path.
+        worker.collect_interval = 1 + random.uintLessThan(usize, 64);
+        var uncollected = Worker.init(allocator, &dict, null);
+        defer uncollected.deinit();
+        uncollected.collect_enabled = false;
 
         var input: [24]u8 = undefined;
         for (&input) |*byte| byte.* = if (random.boolean()) 'a' else 'b';
@@ -463,6 +470,11 @@ test "best path cost matches an exhaustive search over homographs" {
 
         // The path must cost what its tokens add up to, and be the cheapest.
         const tokens = try worker.tokenize(&input);
+        try expectSameTokens(try uncollected.tokenize(&input), tokens);
+        try std.testing.expect(worker.nodes.items.len <= uncollected.nodes.items.len);
+        kept_nodes += worker.nodes.items.len;
+        all_nodes += uncollected.nodes.items.len;
+        try std.testing.expectEqual(tokens.len, try worker.tokenizeCount(&input));
         var total: i32 = 0;
         var right: u16 = 0;
         for (tokens) |token| {
@@ -474,6 +486,7 @@ test "best path cost matches an exhaustive search over homographs" {
         }
         try std.testing.expectEqual(expected, total + dict.matrix.cost(right, 0));
     }
+    try std.testing.expect(kept_nodes < all_nodes);
 }
 
 test "connection-id renumbering preserves tokenization" {

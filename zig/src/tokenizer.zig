@@ -6,6 +6,14 @@ const Allocator = std.mem.Allocator;
 
 pub const unknown_word_base: u32 = 1 << 31;
 pub const unknown_word_id: u32 = std.math.maxInt(u32);
+/// Which of 64 nodes a collection keeps, and the new index of the first.
+const KeptNodes = struct {
+    bits: u64,
+    first: u32,
+};
+/// Nodes added to the full lattice between two collections (see
+/// `Worker.collectNodes`).
+const default_collect_interval = 1024;
 const invalid_node: u32 = std.math.maxInt(u32);
 const invalid_count_node: u32 = std.math.maxInt(u32);
 const max_cached_unknown_boundaries: usize = 8;
@@ -492,9 +500,22 @@ pub const Worker = struct {
     // Nodes ending at the position being extended, in list order, and the
     // best of them for the last left id searched there (see `gatherPreds`).
     preds: std.ArrayList(Pred) = .empty,
+    // Nodes from `young_nodes` on have not been through `collectNodes`, which
+    // runs once there are `collect_at` nodes and needs `kept_nodes`.
+    young_nodes: u32 = 1,
+    collect_at: usize = default_collect_interval,
+    collect_interval: usize = default_collect_interval,
+    kept_nodes: std.ArrayList(KeptNodes) = .empty,
+    /// Cleared to keep the whole lattice (see `sampleConnectionIdWeights`).
+    collect_enabled: bool = true,
     pred_left_id: u32 = no_left_id,
     pred_best: BestPath = undefined,
+    // Nodes are recycled once their end position is done, since counting never
+    // looks back.
     count_nodes: std.ArrayList(CountNode),
+    count_free: u32 = invalid_count_node,
+    // Last node of the list the latest predecessor search walked.
+    count_tail: u32 = invalid_count_node,
     count_end_heads: std.ArrayList(u32),
     tokens: std.ArrayList(Token),
     group_cache: ?GroupCache,
@@ -557,6 +578,7 @@ pub const Worker = struct {
         self.end_heads.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.preds.deinit(self.allocator);
+        self.kept_nodes.deinit(self.allocator);
         self.count_end_heads.deinit(self.allocator);
         self.count_nodes.deinit(self.allocator);
         self.tokens.deinit(self.allocator);
@@ -764,13 +786,14 @@ pub const Worker = struct {
     /// cache (at most about 1 MiB of decoded features plus its index; used
     /// only without the tokenizer's `SharedFeatures` or once that is full,
     /// and not counting the shared table). Tokenizing grows these to
-    /// fit the largest input seen so far (roughly 60 bytes per input byte for
-    /// `tokenize` and 32 for `tokenizeCount` on IPADIC) and keeps them for
+    /// fit the largest input seen so far (roughly 28 bytes per input byte for
+    /// `tokenize` and 6 for `tokenizeCount` on IPADIC) and keeps them for
     /// reuse; see `shrinkTo` and `setRetainedCapacityLimit`.
     pub fn retainedBytes(self: *const Worker) usize {
         return self.nodes.capacity * @sizeOf(Node) +
             self.end_heads.capacity * @sizeOf(u32) +
             self.preds.capacity * @sizeOf(Pred) +
+            self.kept_nodes.capacity * @sizeOf(KeptNodes) +
             self.count_nodes.capacity * @sizeOf(CountNode) +
             self.count_end_heads.capacity * @sizeOf(u32) +
             self.tokens.capacity * @sizeOf(Token) +
@@ -841,6 +864,7 @@ pub const Worker = struct {
                 self.feature_spans.capacity * @sizeOf(FeatureSpan),
                 if (keep_deferred_input) 0 else self.deferred_input.capacity,
                 self.preds.capacity * @sizeOf(Pred),
+                self.kept_nodes.capacity * @sizeOf(KeptNodes),
             };
             const largest = std.mem.indexOfMax(usize, &sizes);
             if (sizes[largest] == 0) break;
@@ -864,7 +888,8 @@ pub const Worker = struct {
                 },
                 6 => self.feature_cache.freeIndex(self.allocator),
                 7 => self.feature_spans.clearAndFree(self.allocator),
-                else => self.preds.clearAndFree(self.allocator),
+                9 => self.preds.clearAndFree(self.allocator),
+                else => self.kept_nodes.clearAndFree(self.allocator),
             }
         }
         // Cache bytes the current tokens borrow cannot be freed now; restart
@@ -883,6 +908,7 @@ pub const Worker = struct {
         var begin: usize = 0;
         while (begin < input.len) : (begin = nextBoundary(input, begin) orelse input.len) {
             if (self.end_heads.items[begin] == invalid_node) continue;
+            if (self.nodes.items.len >= self.collect_at) try self.collectNodes(begin);
             try self.gatherPreds(begin);
 
             var emitted = false;
@@ -911,6 +937,7 @@ pub const Worker = struct {
         var begin: usize = 0;
         while (begin < input.len) : (begin = nextBoundary(input, begin) orelse input.len) {
             if (self.count_end_heads.items[begin] == invalid_count_node) continue;
+            self.count_tail = self.count_end_heads.items[begin];
 
             var emitted = false;
             if (self.dictionary.user_entries.len != 0) {
@@ -922,6 +949,7 @@ pub const Worker = struct {
                 try self.appendTrieEntriesCount(input, begin, &emitted);
             }
             try self.appendUnknownCount(input, begin, emitted);
+            self.releaseCountNodes(begin);
         }
 
         return self.bestCountEndNode(input.len);
@@ -1301,6 +1329,8 @@ pub const Worker = struct {
 
     fn reset(self: *Worker, len: usize) !void {
         self.nodes.clearRetainingCapacity();
+        self.young_nodes = 1;
+        self.collect_at = if (self.collect_enabled) self.collect_interval else std.math.maxInt(usize);
         self.tokens.clearRetainingCapacity();
         self.group_cache = null;
         try self.end_heads.ensureTotalCapacity(self.allocator, len + 1);
@@ -1310,6 +1340,7 @@ pub const Worker = struct {
 
     fn resetCount(self: *Worker, len: usize) !void {
         self.count_nodes.clearRetainingCapacity();
+        self.count_free = invalid_count_node;
         self.group_cache = null;
         try self.count_end_heads.ensureTotalCapacity(self.allocator, len + 1);
         while (self.count_end_heads.items.len < len + 1) try self.count_end_heads.append(self.allocator, invalid_count_node);
@@ -1396,6 +1427,17 @@ pub const Worker = struct {
             existing.token_count = token_count;
             return;
         }
+        const free = self.count_free;
+        if (free != invalid_count_node) {
+            const node = &self.count_nodes.items[free];
+            self.count_free = node.next_end;
+            node.right_id = right_id;
+            node.min_cost = best.cost;
+            node.token_count = token_count;
+            node.next_end = self.count_end_heads.items[end];
+            self.count_end_heads.items[end] = free;
+            return;
+        }
         const index = self.count_nodes.items.len;
         if (index > std.math.maxInt(u32)) unreachable;
         // Grow out of line, then store the fields straight into the lattice
@@ -1422,6 +1464,59 @@ pub const Worker = struct {
             return;
         }
         try self.count_nodes.append(self.allocator, node);
+    }
+
+    /// Drops the nodes added since the last collection that no best path can
+    /// contain any more: those that end before `begin` and precede no node
+    /// that ends later. Most candidates lose at once, so this keeps the
+    /// lattice near the size of the paths instead of all words looked up.
+    /// Node order, and with it the order of each position's list, is kept.
+    noinline fn collectNodes(self: *Worker, begin: usize) !void {
+        const young = self.young_nodes;
+        const nodes = self.nodes.items;
+        try self.kept_nodes.resize(self.allocator, (nodes.len - young + 63) / 64);
+        const groups = self.kept_nodes.items;
+        @memset(groups, .{ .bits = 0, .first = 0 });
+        for (nodes[young..], young..) |*node, i| {
+            if (node.end < begin) continue;
+            // Mark it and its path, up to a part that is already marked.
+            var index: u32 = @intCast(i);
+            while (index >= young) {
+                const group = &groups[(index - young) / 64];
+                const bit = @as(u64, 1) << @truncate(index - young);
+                if (group.bits & bit != 0) break;
+                group.bits |= bit;
+                index = nodes[index].prev_node;
+            }
+        }
+        var kept = young;
+        for (groups, 0..) |*group, group_index| {
+            group.first = kept;
+            var bits = group.bits;
+            while (bits != 0) : (bits &= bits - 1) {
+                // Both links point to older nodes, whose new index is known.
+                // The list link of a node that ends before `begin` is dead.
+                var node = nodes[young + group_index * 64 + @ctz(bits)];
+                node.prev_node = keptIndex(groups, young, node.prev_node);
+                if (node.end >= begin) {
+                    if (node.next_end != invalid_node) node.next_end = keptIndex(groups, young, node.next_end);
+                    // The newest node of a list comes last and stays its head.
+                    self.end_heads.items[node.end] = kept;
+                }
+                nodes[kept] = node;
+                kept += 1;
+            }
+        }
+        self.nodes.shrinkRetainingCapacity(kept);
+        self.young_nodes = kept;
+        self.collect_at = @as(usize, kept) + self.collect_interval;
+    }
+
+    inline fn keptIndex(groups: []const KeptNodes, young: u32, index: u32) u32 {
+        if (index < young) return index;
+        const group = groups[(index - young) / 64];
+        const bit = @as(u64, 1) << @truncate(index - young);
+        return group.first + @popCount(group.bits & (bit - 1));
     }
 
     /// Copies the nodes ending at `begin` into `preds`. Every candidate word
@@ -1477,8 +1572,10 @@ pub const Worker = struct {
         // predecessor position the loop below does not run at all.
         var best_index = first_index;
         var best_cost: i32 = nodes[first_index].min_cost + @as(i32, matrix_row[nodes[first_index].right_id]);
+        var tail = first_index;
         var prev_index = nodes[first_index].next_end;
         while (prev_index != invalid_count_node) : (prev_index = nodes[prev_index].next_end) {
+            tail = prev_index;
             const prev = nodes[prev_index];
             const cost = prev.min_cost + @as(i32, matrix_row[prev.right_id]);
             // Ties keep the later list entry.
@@ -1487,7 +1584,16 @@ pub const Worker = struct {
                 best_cost = cost;
             }
         }
+        self.count_tail = tail;
         return .{ .index = best_index, .cost = best_cost + word_cost };
+    }
+
+    /// Returns the nodes ending at `begin` to the free list. Any predecessor
+    /// search at `begin` left the list's tail in `count_tail`; without one it
+    /// is the head, and only that node is reused.
+    inline fn releaseCountNodes(self: *Worker, begin: usize) void {
+        self.count_nodes.items[self.count_tail].next_end = self.count_free;
+        self.count_free = self.count_end_heads.items[begin];
     }
 
     fn bestEndNode(self: *Worker, end: usize) !u32 {
@@ -1592,6 +1698,7 @@ pub fn sampleConnectionIdWeights(allocator: Allocator, dictionary: *const dict_m
     errdefer weights.deinit(allocator);
     var worker = Worker.init(allocator, dictionary, null);
     defer worker.deinit();
+    worker.collect_enabled = false;
     var heads: std.ArrayList(u32) = .empty;
     defer heads.deinit(allocator);
     var next: std.ArrayList(u32) = .empty;
