@@ -87,6 +87,34 @@ tokenize出力digestは全load経路で一致。tokenize 1回あたりのcycle�
 | `MADV_WILLNEED` | load時間はやや短縮するが、ファイル全体がresidentになりpeak RSSが約89 MiBへ増加。 |
 | binary v3（feature offset table分離） | 残りのload時間約4 msの大半はentry recordを走査する際のpage faultで、v3なら不要になりcount-onlyのRSSも約30 MiB減る見込み。ただしformat変更が必要なため今回は見送り。 |
 
+## 追加評価（2026-12-30）: full経路のpredecessor探索
+
+### 採用
+
+| 候補 | 結果 |
+|---|---|
+| predecessorの連続配列化 | `begin`で終わるnodeを位置ごとに1回だけ`Worker.preds`（12 B/node）へ集め、候補ごとの連結リスト走査を配列走査に置き換えた。 |
+| 直前の`left_id`の結果を再利用 | 隣接する同表記語は`left_id`を共有することが多いため、直前1件の探索結果だけを保持する。7月に不採用とした`(begin, left_id)` cacheと違い表を持たず、短文も悪化しない。 |
+
+IPADIC v4、Apple M4、日本語Wikipedia。旧・新のprebuiltを交互に42回実行した最小値（cycles/byte）。外部負荷が高い状態で測ったため、中央値ではなく最小値を使った。countは未変更で、対照として測定。
+
+| 経路 | 変更前 | 変更後 |
+|---|---:|---:|
+| full（feature未解決）、約6 KB × 4区間の平均 | 107.3 | 91.2（-15%） |
+| full（feature解決込み）、同上 | 109.4 | 92.6（-15%） |
+| full（feature未解決）、短文200行 | 79.6 | 77.0（-3%） |
+| count-only、約6 KB × 4区間の平均（未変更） | 70.9 | 70.9 |
+
+1.5 MB・321,270 tokenのword id・end・costは変更前と一致。
+
+### 評価して不採用・見送り
+
+| 候補 | 理由 |
+|---|---|
+| count-onlyへの同じ変更 | 試作では71.5から72.8 cycles/byteで改善なし。countのtermは辞書build時に支配関係で削減済み。 |
+| full trie termの支配関係による削減 | 392,127件から378,916件へ減り、試作では上の変更に加えて約3%改善。出力も一致したが、効果を得るには辞書の再buildが必要なため見送り。 |
+| Blood 0.0.23への移植 | trie検索とViterbiだけを同じアルゴリズムで比較し、Zig 39.1に対し59.1 cycles/byte。raw pointerの読み書きごとにNULL検査が入る。 |
+
 ## 検証
 
 - `cargo test -p delarocha --features zig-ffi`
